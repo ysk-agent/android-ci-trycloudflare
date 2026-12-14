@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   trycloudflare:
@@ -84,6 +85,18 @@ jobs:
             echo "- Tunnel log: \`/tmp/cloudflared/ssh.log\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "trycloudflare ready: $HOST"
+
+      - name: Publish hostname as artifact
+        run: |
+          # host.txt holds the full https:// URL; artifact holds hostname only.
+          sed -E 's#https?://##' /tmp/cloudflared/host.txt > /tmp/cloudflared/hostname.txt
+          cat /tmp/cloudflared/hostname.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trycloudflare-host
+          path: /tmp/cloudflared/hostname.txt
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Stay alive
         run: |
