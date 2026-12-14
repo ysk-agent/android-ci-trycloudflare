@@ -5,6 +5,10 @@ name: trycloudflare-spike
 # No Flutter, no emulator, no Tailscale. sshd (key auth only) + cloudflared
 # only, then stay alive so the VM can SSH in via the tunnel hostname.
 #
+# TEST-ONLY: publishing the tunnel hostname as an artifact is for this trial
+# only. In production, use a fixed hostname (named Tunnel) and never publish
+# the hostname via an artifact.
+#
 # Success criterion: the step summary shows a *.trycloudflare.com hostname
 # and the VM can `ssh runner@<host>` via `cloudflared access ssh`.
 
@@ -87,6 +91,8 @@ jobs:
           echo "trycloudflare ready: $HOST"
 
       - name: Publish hostname as artifact
+        # TEST-ONLY: artifactでホスト名を出すのは試し専用。本番は固定ホスト名
+        # (named Tunnel) を使い、artifactでホスト名を出さないこと。
         run: |
           # host.txt holds the full https:// URL; artifact holds hostname only.
           sed -E 's#https?://##' /tmp/cloudflared/host.txt > /tmp/cloudflared/hostname.txt
