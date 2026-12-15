@@ -1,0 +1,95 @@
+name: named-tunnel-spike
+
+# Named Tunnel trial: prove a GitHub Actions runner can be reached via the
+# fixed named Tunnel hostname ssh.relaybox.dpdns.org without Tailscale.
+# No Flutter, no emulator, no Tailscale. sshd (key auth only) + cloudflared
+# only, then stay alive so the VM can SSH in via the fixed hostname.
+#
+# Production shape: the hostname is fixed (named Tunnel "interactive") and
+# is never exported through an artifact. The tunnel token lives in the
+# CF_TUNNEL_TOKEN repo secret.
+#
+# Success criterion: the VM (or moto egress) can
+# `ssh runner@ssh.relaybox.dpdns.org` via `cloudflared access ssh`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lifetime_minutes:
+        description: "How long to keep the session alive (5-60)"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  named-tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start sshd for interactive access
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFrjmE8tlkKWk5BHDeD2nVjZ1Oml7VjK/HXPUuKWpxoZ hatch" >> ~/.ssh/authorized_keys
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEc7bh0eN3H1a4JZFdMXlmXvB0/DY/zEfbrkA+ayLEHr mio" >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq openssh-server
+          fi
+          sudo mkdir -p /run/sshd
+          sudo ssh-keygen -A
+          sudo /usr/sbin/sshd -E /tmp/sshd.log || sudo service ssh start || true
+          sleep 1
+          ss -ltn | grep ':22 ' || (echo "::error::sshd did not start"; cat /tmp/sshd.log || true; exit 1)
+          echo "sshd is listening"
+
+      - name: Start named Tunnel (interactive)
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+        run: |
+          set -e
+          mkdir -p /tmp/cloudflared
+          curl -fsSL -o /tmp/cloudflared/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared/cloudflared
+          /tmp/cloudflared/cloudflared --version
+          nohup /tmp/cloudflared/cloudflared tunnel run \
+            --token "$CF_TUNNEL_TOKEN" \
+            --logfile /tmp/cloudflared/tunnel.log \
+            > /tmp/cloudflared/stdout.log 2>&1 &
+          echo $! > /tmp/cloudflared/pid
+          echo "cloudflared pid $(cat /tmp/cloudflared/pid)"
+          for i in $(seq 1 30); do
+            if grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          if ! grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
+            echo "::error::tunnel did not register"
+            cat /tmp/cloudflared/tunnel.log || true
+            exit 1
+          fi
+          echo "tunnel registered"
+          {
+            echo "## named Tunnel (interactive)"
+            echo ""
+            echo "- SSH host: \`ssh.relaybox.dpdns.org\`"
+            echo "- From VM: \`ssh -F ~/.ssh/config runner@ssh.relaybox.dpdns.org\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stay alive
+        run: |
+          LIFE="${{ inputs.lifetime_minutes }}"
+          case "$LIFE" in (*[!0-9]*|'') LIFE=30;; esac
+          if [ "$LIFE" -lt 5 ]; then LIFE=5; fi
+          if [ "$LIFE" -gt 60 ]; then LIFE=60; fi
+          echo "Staying alive for $LIFE minutes."
+          for m in $(seq 1 "$LIFE"); do
+            sleep 60
+            echo "alive: minute $m/$LIFE - $(date -u +%H:%M:%S)"
+          done
+          echo "Lifetime over; job ends and the tunnel connection drops with it."
