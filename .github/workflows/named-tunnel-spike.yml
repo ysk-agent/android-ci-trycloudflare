@@ -56,9 +56,8 @@ jobs:
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared/cloudflared
           /tmp/cloudflared/cloudflared --version
-          nohup /tmp/cloudflared/cloudflared tunnel run \
+          nohup /tmp/cloudflared/cloudflared --logfile /tmp/cloudflared/tunnel.log tunnel run \
             --token "$CF_TUNNEL_TOKEN" \
-            --logfile /tmp/cloudflared/tunnel.log \
             > /tmp/cloudflared/stdout.log 2>&1 &
           echo $! > /tmp/cloudflared/pid
           echo "cloudflared pid $(cat /tmp/cloudflared/pid)"
