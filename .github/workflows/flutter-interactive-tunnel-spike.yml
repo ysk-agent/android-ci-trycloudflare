@@ -1,0 +1,228 @@
+name: flutter-interactive-tunnel-spike
+
+# Tunnel variant of flutter-interactive-spike: same interactive Flutter
+# session (Flutter 3.50.1, emulator with the moto g05 profile, sshd, `flutter
+# run` in tmux, stay-alive), but the runner is reached through the fixed
+# named Cloudflare Tunnel hostname ssh.relaybox.dpdns.org instead of the
+# tailnet. No TS_AUTHKEY, no Tailscale join. The tunnel token lives in the
+# CF_TUNNEL_TOKEN repo secret (already present in this trial repo).
+#
+# --logfile is a GLOBAL cloudflared flag: the correct form is
+#   cloudflared --logfile /tmp/cloudflared/tunnel.log tunnel run --token "$CF_TUNNEL_TOKEN"
+# The form `cloudflared tunnel run --token ... --logfile ...` fails with
+# "flag provided but not defined: -logfile" (killed the first two
+# named-tunnel runs, 2026-12-15).
+#
+# Success criterion: the VM can `ssh runner@ssh.relaybox.dpdns.org`
+# (key auth, Moka/mio VM key) and finds the tmux `flutter run` session and
+# the booted emulator alive on the runner.
+#
+# TRIAL ONLY. Port to ysk-agent/android-ci only after this variant verifies
+# end to end here. The fixed hostname is never exported through an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lifetime_minutes:
+        description: "How long to keep the session alive (5-60)"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  interactive-tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          # Pinned to 3.50.1 to match the VM golden environment and the
+          # vertical-browser CI build pin (was: channel stable, which
+          # drifted to 3.50.3 in the 2026-12-13 v0.1.2 session).
+          flutter-version: "3.50.1"
+          cache: true
+
+      - name: Show Flutter version
+        run: flutter --version
+
+      - name: Create sample app
+        run: |
+          flutter create --project-name spike_app spike_app
+          cd spike_app && flutter pub get
+          echo "sample app ready at $GITHUB_WORKSPACE/spike_app"
+
+      - name: Start sshd for interactive access
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFrjmE8tlkKWk5BHDeD2nVjZ1Oml7VjK/HXPUuKWpxoZ hatch" >> ~/.ssh/authorized_keys
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEc7bh0eN3H1a4JZFdMXlmXvB0/DY/zEfbrkA+ayLEHr mio" >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq openssh-server
+          fi
+          sudo apt-get install -y -qq tmux >/dev/null 2>&1 || true
+          sudo mkdir -p /run/sshd
+          sudo ssh-keygen -A
+          sudo /usr/sbin/sshd -E /tmp/sshd.log || sudo service ssh start || true
+          sleep 1
+          ss -ltn | grep ':22 ' || (echo "::error::sshd did not start"; cat /tmp/sshd.log || true; exit 1)
+          echo "sshd is listening"
+
+      - name: Start named Tunnel (interactive)
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+        run: |
+          set -e
+          mkdir -p /tmp/cloudflared
+          curl -fsSL -o /tmp/cloudflared/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared/cloudflared
+          /tmp/cloudflared/cloudflared --version
+          nohup /tmp/cloudflared/cloudflared --logfile /tmp/cloudflared/tunnel.log tunnel run \
+            --token "$CF_TUNNEL_TOKEN" \
+            > /tmp/cloudflared/stdout.log 2>&1 &
+          echo $! > /tmp/cloudflared/pid
+          echo "cloudflared pid $(cat /tmp/cloudflared/pid)"
+          for i in $(seq 1 45); do
+            if grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/cloudflared/pid)" 2>/dev/null; then
+              echo "::error::cloudflared process died during registration wait"
+              break
+            fi
+            sleep 2
+          done
+          if ! grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
+            echo "::error::tunnel did not register"
+            echo "--- tunnel.log ---"
+            cat /tmp/cloudflared/tunnel.log || true
+            echo "--- stdout.log ---"
+            cat /tmp/cloudflared/stdout.log || true
+            echo "--- pid alive? ---"
+            kill -0 "$(cat /tmp/cloudflared/pid)" 2>/dev/null && echo "alive" || echo "dead"
+            exit 1
+          fi
+          echo "tunnel registered"
+
+      - name: Boot Android emulator in background
+        run: |
+          cat > ~/boot-emulator.sh <<'EOS'
+          #!/bin/bash
+          exec > ~/emulator.log 2>&1
+          set -x
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          # On this runner image avdmanager creates AVDs under
+          # ~/.config/.android/avd, which the emulator does not search by
+          # default (found the hard way in the 2026-12-02 spike run).
+          # Pin ANDROID_AVD_HOME so creation and launch agree.
+          export ANDROID_AVD_HOME="$HOME/.config/.android/avd"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "system-images;android-35;google_apis;x86_64"
+          # moto g05 hardware profile (Yosuke's real device, 2026-12-13):
+          # 6.67" IPS LCD, 720x1604, ~264 ppi, 90 Hz, Helio G81 Extreme,
+          # 4 GB RAM, Android 15 (API 35). Sources: motorola.com product
+          # page (6.7" display, Helio G81 Extreme, 4 GB RAM, 5200 mAh,
+          # 90 Hz) and Motorola help (Android 15); 720x1604 / 264 ppi
+          # from the spec sheets (nanoreview, BT Business Direct, ICEcat).
+          # pixel_6 is only the base device template: it carries the
+          # x86_64 ABI the system image needs. The effective profile is
+          # forced below via config.ini (720 px at 264 dpi is a 6.67"
+          # diagonal: sqrt((720/264)^2 + (1604/264)^2) = 6.66").
+          echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n moto-g05 -k "system-images;android-35;google_apis;x86_64" --device pixel_6
+          AVD_DIR="$ANDROID_AVD_HOME/moto-g05.avd"
+          for kv in "hw.lcd.width=720" "hw.lcd.height=1604" "hw.lcd.density=264" "hw.ramSize=4096" "hw.device.name=moto g05" "hw.device.manufacturer=Motorola"; do
+            k="${kv%%=*}"
+            if grep -q "^${k}=" "$AVD_DIR/config.ini"; then
+              sed -i "s|^${k}=.*|${kv}|" "$AVD_DIR/config.ini"
+            else
+              echo "$kv" >> "$AVD_DIR/config.ini"
+            fi
+          done
+          grep -E '^(hw.lcd.width|hw.lcd.height|hw.lcd.density|hw.ramSize|hw.device.name|hw.device.manufacturer)=' "$AVD_DIR/config.ini"
+          nohup "$SDK/emulator/emulator" -avd moto-g05 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save > ~/emulator-run.log 2>&1 &
+          "$SDK/platform-tools/adb" wait-for-device
+          for i in $(seq 1 60); do
+            if [ "$("$SDK/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              echo "EMULATOR_BOOTED after ${i}0s-ish"
+              touch ~/emulator-ready
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "EMULATOR_BOOT_TIMEOUT"
+          exit 1
+          EOS
+          chmod +x ~/boot-emulator.sh
+          nohup ~/boot-emulator.sh >/dev/null 2>&1 &
+          echo "emulator boot started in background (log: ~/emulator.log)"
+
+      - name: Publish session info
+        run: |
+          {
+            echo "## Flutter interactive spike (named Tunnel)"
+            echo ""
+            echo "- SSH host: \`ssh.relaybox.dpdns.org\`"
+            echo "- SSH: \`ssh -F ~/.ssh/config runner@ssh.relaybox.dpdns.org\` (key auth, Moka/mio VM key)"
+            echo "- Sample app: \`~/work/android-ci-trycloudflare/android-ci-trycloudflare/spike_app\` (runner workspace)"
+            echo "- Emulator log: \`~/emulator.log\`, ready flag: \`~/emulator-ready\`"
+            echo "- Emulator: AVD \`moto-g05\` (moto g05 profile: 720x1604, 264 dpi, 4 GB RAM, Android 15 / API 35)"
+            echo "- Tunnel: named Tunnel \`interactive\`, ingress \`ssh.relaybox.dpdns.org -> ssh://localhost:22\`"
+            echo "- Lifetime: ${{ inputs.lifetime_minutes }} minutes from job start"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify emulator matches moto g05
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ADB="$SDK/platform-tools/adb"
+          # The boot script runs in the background; wait for its ready flag.
+          for i in $(seq 1 90); do
+            [ -f ~/emulator-ready ] && break
+            sleep 10
+          done
+          if [ ! -f ~/emulator-ready ]; then
+            echo "::error::emulator did not boot (no ~/emulator-ready after ~15 min)"
+            tail -n 50 ~/emulator.log || true
+            exit 1
+          fi
+          {
+            echo "### Emulator profile (moto g05)"
+            echo ""
+            echo "- AVD: \`moto-g05\`"
+            echo "- Size: \`$("$ADB" shell wm size | tr -d '\r')\`"
+            echo "- Density: \`$("$ADB" shell wm density | tr -d '\r')\`"
+            echo "- SDK: \`$("$ADB" shell getprop ro.build.version.sdk | tr -d '\r')\`"
+            echo "- Android: \`$("$ADB" shell getprop ro.build.version.release | tr -d '\r')\`"
+            echo "- Model: \`$("$ADB" shell getprop ro.product.model | tr -d '\r')\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          "$ADB" shell wm size
+          "$ADB" shell wm density
+          # getprop takes at most one property name per call.
+          "$ADB" shell getprop ro.build.version.sdk
+          "$ADB" shell getprop ro.build.version.release
+          "$ADB" shell getprop ro.product.model
+
+      - name: Stay alive
+        run: |
+          LIFE="${{ inputs.lifetime_minutes }}"
+          case "$LIFE" in (*[!0-9]*|'') LIFE=30;; esac
+          if [ "$LIFE" -lt 5 ]; then LIFE=5; fi
+          if [ "$LIFE" -gt 60 ]; then LIFE=60; fi
+          echo "Staying alive for $LIFE minutes."
+          for m in $(seq 1 "$LIFE"); do
+            sleep 60
+            EMU="booting"
+            [ -f ~/emulator-ready ] && EMU="ready"
+            TUN="down"
+            grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null && TUN="up"
+            echo "alive: minute $m/$LIFE emulator=$EMU tunnel=$TUN - $(date -u +%H:%M:%S)"
+          done
+          echo "Lifetime over; job ends and the tunnel connection drops with it."
