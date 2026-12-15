@@ -56,6 +56,27 @@ jobs:
           cd spike_app && flutter pub get
           echo "sample app ready at $GITHUB_WORKSPACE/spike_app"
 
+      - name: Make Flutter and adb available to SSH sessions
+        run: |
+          # flutter-action puts Flutter on PATH only for workflow steps
+          # (via GITHUB_PATH); an SSH session does not inherit it, so a
+          # plain `flutter run` over SSH fails with "command not found"
+          # (observed 2026-12-15 in this trial run). ~/.local/bin is on
+          # the runner's default SSH PATH, so symlink the tools there
+          # and record ANDROID_HOME in ~/.bashrc for interactive shells.
+          FLUTTER_BIN="/opt/hostedtoolcache/flutter/stable-3.50.1-x64/flutter/bin"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p ~/.local/bin
+          ln -sf "$FLUTTER_BIN/flutter" ~/.local/bin/flutter
+          ln -sf "$FLUTTER_BIN/dart" ~/.local/bin/dart
+          ln -sf "$SDK/platform-tools/adb" ~/.local/bin/adb
+          {
+            echo "export ANDROID_HOME=\"$SDK\""
+            echo 'export PATH="$HOME/.local/bin:$PATH"'
+          } >> ~/.bashrc
+          ~/.local/bin/flutter --version | head -1
+          echo "adb: $(~/.local/bin/adb --version 2>&1 | head -1)"
+
       - name: Start sshd for interactive access
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
