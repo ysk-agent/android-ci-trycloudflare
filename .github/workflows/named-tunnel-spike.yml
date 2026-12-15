@@ -62,15 +62,24 @@ jobs:
             > /tmp/cloudflared/stdout.log 2>&1 &
           echo $! > /tmp/cloudflared/pid
           echo "cloudflared pid $(cat /tmp/cloudflared/pid)"
-          for i in $(seq 1 30); do
+          for i in $(seq 1 45); do
             if grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/cloudflared/pid)" 2>/dev/null; then
+              echo "::error::cloudflared process died during registration wait"
               break
             fi
             sleep 2
           done
           if ! grep -q "Registered tunnel connection" /tmp/cloudflared/tunnel.log 2>/dev/null; then
             echo "::error::tunnel did not register"
+            echo "--- tunnel.log ---"
             cat /tmp/cloudflared/tunnel.log || true
+            echo "--- stdout.log ---"
+            cat /tmp/cloudflared/stdout.log || true
+            echo "--- pid alive? ---"
+            kill -0 "$(cat /tmp/cloudflared/pid)" 2>/dev/null && echo "alive" || echo "dead"
             exit 1
           fi
           echo "tunnel registered"
